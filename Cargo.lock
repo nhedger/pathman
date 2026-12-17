@@ -257,6 +257,7 @@ dependencies = [
  "predicates",
  "temp-env",
  "thiserror",
+ "windows-sys",
  "winreg",
 ]
 
