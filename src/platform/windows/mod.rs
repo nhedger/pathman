@@ -1,99 +1,188 @@
-use crate::PathmanError::{UnableToOpenEnvironmentKey, UnableToWritePathEnvironmentKey};
+#[cfg(test)]
+mod tests;
+
 use crate::UpdateType;
 use crate::error::PathmanError;
+use crate::error::PathmanError::{
+    UnableToOpenEnvironmentKey, UnableToReadPathEnvironmentKey, UnableToWritePathEnvironmentKey,
+};
 use crate::platform::PathUpdater;
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use winreg::RegKey;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+use std::ptr::null_mut;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+use winreg::enums::{
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegType,
+};
+use winreg::types::FromRegValue;
+use winreg::{RegKey, RegValue};
+
+/// How long each top-level window gets to handle the environment change.
+const BROADCAST_TIMEOUT_MS: u32 = 5000;
 
 /// Path Updater for Windows
 pub struct WindowsPathUpdater;
 
-impl WindowsPathUpdater {
-    /// Retrieves the user's current PATH environment variable from the Windows registry.
-    fn get_path() -> Result<String, PathmanError> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+/// Where to insert the new entry in PATH
+#[derive(Clone, Copy)]
+enum Position {
+    Start,
+    End,
+}
 
-        let env_key = match hkcu.open_subkey("Environment") {
-            Ok(env_key) => env_key,
-            Err(_) => return Err(UnableToOpenEnvironmentKey),
-        };
+/// The PATH value stored in the registry
+struct StoredPath {
+    value: OsString,
 
-        let path = env_key.get_value("Path").unwrap_or_else(|_| String::new());
+    /// The registry type of the value, which must survive updates: Windows only
+    /// expands variables such as `%USERPROFILE%` in `REG_EXPAND_SZ` values.
+    vtype: RegType,
+}
 
-        Ok(path)
+impl StoredPath {
+    /// Reads PATH from the given registry key.
+    ///
+    /// Only a missing value is treated as an empty PATH. Any other failure is
+    /// returned, as carrying on would overwrite the entries we could not read.
+    fn read(env_key: &RegKey) -> Result<Self, PathmanError> {
+        match env_key.get_raw_value("Path") {
+            Ok(raw) if matches!(raw.vtype, REG_SZ | REG_EXPAND_SZ) => Ok(Self {
+                value: OsString::from_reg_value(&raw)
+                    .map_err(|_| UnableToReadPathEnvironmentKey)?,
+                vtype: raw.vtype,
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self {
+                value: OsString::new(),
+                vtype: REG_EXPAND_SZ,
+            }),
+            _ => Err(UnableToReadPathEnvironmentKey),
+        }
     }
 
-    /// Set the PATH value in the registry
-    fn set_path(new_path: &str) -> Result<(), PathmanError> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    /// Writes PATH to the given registry key, keeping its registry type.
+    fn write(self, env_key: &RegKey) -> Result<(), PathmanError> {
+        let bytes: Vec<u8> = self
+            .value
+            .encode_wide()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
 
-        let env_key = match hkcu.open_subkey_with_flags("Environment", KEY_SET_VALUE) {
-            Ok(env_key) => env_key,
-            Err(_) => return Err(UnableToOpenEnvironmentKey),
-        };
+        env_key
+            .set_raw_value(
+                "Path",
+                &RegValue {
+                    bytes: bytes.into(),
+                    vtype: self.vtype,
+                },
+            )
+            .map_err(|_| UnableToWritePathEnvironmentKey)
+    }
 
-        match env_key.set_value("Path", &new_path) {
-            Ok(_) => {}
-            Err(_) => return Err(UnableToWritePathEnvironmentKey),
+    /// Determines if the given path is already an entry of PATH.
+    fn contains(&self, path: &OsStr) -> bool {
+        let path = normalize(&path.to_string_lossy());
+
+        self.value
+            .to_string_lossy()
+            .split(';')
+            .any(|entry| normalize(entry) == path)
+    }
+
+    /// Inserts the given path at the given position.
+    fn insert(&mut self, path: &OsStr, position: Position) {
+        if self.value.is_empty() {
+            self.value = path.to_owned();
+            return;
         }
 
-        Ok(())
+        let (first, last) = match position {
+            Position::Start => (path, self.value.as_os_str()),
+            Position::End => (self.value.as_os_str(), path),
+        };
+
+        let mut value = first.to_owned();
+        value.push(";");
+        value.push(last);
+        self.value = value;
+    }
+}
+
+/// Normalizes a path for comparison, ignoring case, the kind of slash and
+/// trailing slashes.
+fn normalize(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// Adds the given path to the PATH value stored in the given registry key.
+fn add_to_key(
+    env_key: &RegKey,
+    path: &Path,
+    position: Position,
+) -> Result<UpdateType, PathmanError> {
+    let path = path.as_os_str();
+    let mut stored = StoredPath::read(env_key)?;
+
+    if stored.contains(path) {
+        return Ok(UpdateType::AlreadyInPath);
     }
 
-    /// Determines if the given path exists in the current PATH environment variable.
-    ///
-    /// When comparing the paths, this function will ignore trailing slashes so that
-    /// if this is the only different we don't add the path twice.
-    fn path_exists_in_path(path: &str, path_env: &str) -> bool {
-        let normalized_path = path.trim_end_matches(&['/', '\\'][..]);
+    stored.insert(path, position);
+    stored.write(env_key)?;
 
-        path_env.split(';').any(|segment| {
-            let normalized_segment = segment.trim_end_matches(&['/', '\\'][..]);
+    Ok(UpdateType::Success)
+}
 
-            normalized_path == normalized_segment
-        })
+/// Adds the given path to the current user's PATH.
+fn add_to_user_path(path: &Path, position: Position) -> Result<UpdateType, PathmanError> {
+    let env_key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags("Environment", KEY_QUERY_VALUE | KEY_SET_VALUE)
+        .map_err(|_| UnableToOpenEnvironmentKey)?;
+
+    let update = add_to_key(&env_key, path, position)?;
+
+    if update == UpdateType::Success {
+        broadcast_environment_change();
+    }
+
+    Ok(update)
+}
+
+/// Tells running programs, such as Explorer, to reload their environment so that
+/// newly opened terminals see the updated PATH.
+///
+/// This is best effort: PATH has already been saved, and a window that does not
+/// respond must not turn the update into a failure.
+fn broadcast_environment_change() {
+    let environment: Vec<u16> = "Environment\0".encode_utf16().collect();
+
+    // SAFETY: `environment` is a null-terminated UTF-16 string that outlives this
+    // synchronous call, and a null result pointer is allowed.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            environment.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            BROADCAST_TIMEOUT_MS,
+            null_mut(),
+        );
     }
 }
 
 impl PathUpdater for WindowsPathUpdater {
     fn prepend<P: AsRef<Path>>(path: P, _: Option<&str>) -> Result<UpdateType, PathmanError> {
-        let path = path.as_ref().to_string_lossy().to_string();
-        let current_path = Self::get_path()?;
-
-        // Check if the path already exists in PATH
-        if Self::path_exists_in_path(&path, &current_path) {
-            return Ok(UpdateType::AlreadyInPath);
-        }
-
-        // Prepend the new path to the beginning of PATH
-        let new_path = if current_path.is_empty() {
-            path
-        } else {
-            format!("{path};{current_path}")
-        };
-
-        Self::set_path(&new_path)?;
-        Ok(UpdateType::Success)
+        add_to_user_path(path.as_ref(), Position::Start)
     }
 
     fn append<P: AsRef<Path>>(path: P, _: Option<&str>) -> Result<UpdateType, PathmanError> {
-        let path = path.as_ref().to_string_lossy().to_string();
-        let current_path = Self::get_path()?;
-
-        // Check if the path already exists in PATH
-        if Self::path_exists_in_path(&path, &current_path) {
-            return Ok(UpdateType::AlreadyInPath);
-        }
-
-        // Append the new path to the end of PATH
-        let new_path = if current_path.is_empty() {
-            path
-        } else {
-            format!("{current_path};{path}")
-        };
-
-        Self::set_path(&new_path)?;
-        Ok(UpdateType::Success)
+        add_to_user_path(path.as_ref(), Position::End)
     }
 }
